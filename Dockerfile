@@ -10,7 +10,6 @@ ENV TZ=Asia/Shanghai
 RUN apt-get update && apt-get install -y --no-install-recommends \
     cups \
     cups-client \
-    cups-ipp-utils \
     libreoffice-writer \
     libreoffice-calc \
     libreoffice-impress \
