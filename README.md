@@ -65,7 +65,7 @@
 - **打印服务**: CUPS 2.0+
 - **文档转换**: LibreOffice 6.0+
 - **PDF 处理**: poppler-utils (pdftoppm), pdftk
-- **IPP 协议**: ipptool (`cups-ipp-utils`，由 `cups` 依赖链自动安装)
+- **IPP 协议**: ipptool (`cups-ipp-utils`)
 
 ## 部署指导-容器安装(推荐)
 ### 1. 部署容器
@@ -126,7 +126,7 @@ cd cups-web-print-main
 #### 安装系统依赖
 ```bash
 sudo apt-get update
-sudo apt-get install -y cups cups-client \
+sudo apt-get install -y cups cups-client cups-ipp-utils \
     libreoffice-writer libreoffice-calc libreoffice-impress \
     poppler-utils pdftk python3-pip
 ```
@@ -375,7 +375,7 @@ A web-based print service built with Python Flask and CUPS, supporting file uplo
 - **Print Service**: CUPS 2.0+
 - **Document Conversion**: LibreOffice 6.0+
 - **PDF Processing**: poppler-utils (pdftoppm), pdftk
-- **IPP Protocol**: ipptool (`cups-ipp-utils`, pulled in automatically by `cups`)
+- **IPP Protocol**: ipptool (`cups-ipp-utils`)
 
 ## Deployment Guide - Container Installation (Recommended)
 
@@ -442,7 +442,7 @@ cd cups-web-print-main
 #### Install System Dependencies
 ```bash
 sudo apt-get update
-sudo apt-get install -y cups cups-client \
+sudo apt-get install -y cups cups-client cups-ipp-utils \
     libreoffice-writer libreoffice-calc libreoffice-impress \
     poppler-utils pdftk python3-pip
 ```

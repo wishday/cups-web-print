@@ -18,6 +18,7 @@ import logging
 import re
 import shutil
 import glob
+import tempfile
 
 from i18n import t, msg, get_request_lang
 
@@ -1349,85 +1350,193 @@ def submit_print_job(filepath, printer_name, color_mode='mono', duplex='two-side
             }
         return job_id, False
 
+# job-state 是 CUPS 维护的权威状态，跨版本稳定：
+# CUPS 2.2.7 ~ 2.4.7 在任务完成/取消/中止时会把 job-state-reasons 统一覆盖成
+# processing-to-stop-point，因此不能用 reasons 字符串判定终态；2.4.8 起才修复。
+# 只有这三个是离开活动队列的终态；processing-stopped 在队列内仍应显示“已停止”。
+_JOB_STATE_TO_FINAL = {
+    'completed': 'completed',
+    'canceled': 'cancelled',
+    'aborted': 'failed',
+}
+
+# 对用户没有信息量的 job-state-reasons，展示前过滤掉
+_UNINFORMATIVE_REASONS = {'none', 'processing-to-stop-point'}
+
+_job_state_unavailable_logged = False
+
+
+def _displayable_reason(reasons):
+    """过滤无意义的 job-state-reasons，避免把 processing-to-stop-point 展示给用户。"""
+    if not reasons:
+        return ''
+    tokens = [r.strip() for r in reasons.split(',')]
+    tokens = [r for r in tokens if r and r not in _UNINFORMATIVE_REASONS]
+    return ', '.join(tokens)
+
+
+def _query_job_state(printer_name, cups_job_id, timeout=5):
+    """
+    通过本地 CUPS 的 IPP 接口读取该任务的 job-state。
+
+    使用 ipptool 而不是解析 lpstat：lpstat 不输出 job-state 数值，而
+    job-state-reasons 在旧版 CUPS 上会被统一覆盖，无法区分终态。
+
+    Returns:
+        (state, reasons)，state 为小写状态名（completed / canceled / aborted /
+        pending-held / processing 等）；查询失败返回 (None, '')。
+    """
+    global _job_state_unavailable_logged
+
+    test_content = f"""{{
+    NAME "Get-Job-State"
+    OPERATION Get-Job-Attributes
+    GROUP operation
+    ATTR charset attributes-charset utf-8
+    ATTR language attributes-natural-language en
+    ATTR uri printer-uri ipp://localhost/printers/{printer_name}
+    ATTR integer job-id {int(cups_job_id)}
+    ATTR keyword requested-attributes job-state,job-state-reasons
+}}
+"""
+    test_file = None
+    try:
+        fd, test_file = tempfile.mkstemp(suffix='.test')
+        os.write(fd, test_content.encode('utf-8'))
+        os.close(fd)
+        result = subprocess.run(
+            ['ipptool', '-tv', f'ipp://localhost/printers/{printer_name}', test_file],
+            capture_output=True, text=True, timeout=timeout,
+            env={**os.environ, 'LC_ALL': 'C'}
+        )
+        output = result.stdout or ''
+    except FileNotFoundError:
+        if not _job_state_unavailable_logged:
+            logger.error("ipptool 不可用（需要 cups-ipp-utils），无法查询 job-state")
+            _job_state_unavailable_logged = True
+        return None, ''
+    except subprocess.TimeoutExpired:
+        logger.warning(f"查询任务 {cups_job_id} 的 job-state 超时")
+        return None, ''
+    except Exception as e:
+        logger.warning(f"查询任务 {cups_job_id} 的 job-state 失败：{e}")
+        return None, ''
+    finally:
+        if test_file:
+            try:
+                os.unlink(test_file)
+            except OSError:
+                pass
+
+    # ipptool 即使 IPP 返回 not-found 也可能退出码为 0，必须看 status-code
+    if 'status-code = successful-ok' not in output:
+        return None, ''
+    match = re.search(r'^\s*job-state \(enum\)\s*=\s*(\S+)', output, re.MULTILINE)
+    if not match:
+        return None, ''
+    state = match.group(1).strip().lower()
+    reasons_match = re.search(
+        r'^\s*job-state-reasons \((?:keyword|1setOf keyword)\)\s*=\s*(.*)$',
+        output, re.MULTILINE
+    )
+    reasons = reasons_match.group(1).strip().lower() if reasons_match else ''
+    return state, reasons
+
+
+# 打印机能力缓存：只缓存“确认支持”的结果，避免临时查询失败被长期记住
+_printer_caps_cache = {}  # printer_name -> (过期时间戳, 设备URI)
+_printer_caps_lock = threading.Lock()
+_PRINTER_CAPS_TTL = 300  # 秒
+
+
+def _query_operations_supported(uri, timeout=5):
+    """查询打印机（设备 URI）的 operations-supported 是否包含 Get-Job-Attributes。"""
+    test_content = f"""{{
+    NAME "Get-Printer-Operations"
+    OPERATION Get-Printer-Attributes
+    GROUP operation
+    ATTR charset attributes-charset utf-8
+    ATTR language attributes-natural-language en
+    ATTR uri printer-uri {uri}
+    ATTR keyword requested-attributes operations-supported
+}}
+"""
+    test_file = None
+    try:
+        fd, test_file = tempfile.mkstemp(suffix='.test')
+        os.write(fd, test_content.encode('utf-8'))
+        os.close(fd)
+        result = subprocess.run(
+            ['ipptool', '-tv', uri, test_file],
+            capture_output=True, text=True, timeout=timeout,
+            env={**os.environ, 'LC_ALL': 'C'}
+        )
+        output = result.stdout or ''
+    except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
+        return False
+    except Exception as e:
+        logger.warning(f"查询打印机能力失败：{e}")
+        return False
+    finally:
+        if test_file:
+            try:
+                os.unlink(test_file)
+            except OSError:
+                pass
+
+    if 'status-code = successful-ok' not in output:
+        return False
+    ops_text = ' '.join(re.findall(
+        r'^\s*operations-supported \(1setOf enum\)\s*=\s*(.*)$',
+        output, re.MULTILINE
+    ))
+    if not ops_text:
+        return False
+    operations = {op.strip().lower() for op in re.split(r'[,\s]+', ops_text) if op.strip()}
+    return 'get-job-attributes' in operations
+
+
+def printer_supports_get_job_attributes(printer_name):
+    """
+    判断打印机是否声明支持 Get-Job-Attributes。
+
+    CUPS 的 ipp backend 只有在 waitjob=on **且**打印机支持 Get-Job-Attributes
+    时才会等待打印机终态；否则数据发完就结束本地任务，不能确认出纸完成。
+    """
+    uri = get_printer_uri(printer_name)
+    if not uri or not re.match(r'^ipps?://', uri, re.IGNORECASE):
+        return False
+
+    now = time.time()
+    with _printer_caps_lock:
+        cached = _printer_caps_cache.get(printer_name)
+        if cached and cached[0] > now and cached[1] == uri:
+            return True
+
+    supported = _query_operations_supported(uri)
+    if supported:
+        with _printer_caps_lock:
+            _printer_caps_cache[printer_name] = (now + _PRINTER_CAPS_TTL, uri)
+    return supported
+
+
 def get_job_final_state(printer_name, cups_job_id):
     """
-    查询 CUPS 历史队列确认任务的最终状态
+    查询 CUPS 任务的最终状态。
 
-    任务离开活动队列并不等于成功完成，可能是被取消或中止。
-    通过 lpstat -l -W all 解析该任务的属性块，读取其中的 Alerts/Alert 字段判断：
-    - 包含 cancel: 被取消（如 job-canceled-by-user / cups-remote-canceled）
-    - 包含 abort 或 job-completed-with-errors: 被中止或出错
-    - 包含 cups-ipp-missing-get-job-attributes / missing-job-history /
-      missing-job-state / missing-job-id: IPP backend 实际无法等待打印机终态，
-      返回 unknown（即使同时出现 completed 关键字也不能确认出纸完成）
-    - 明确包含 job-completed-successfully / job-completed-with-warnings /
-      cups-remote-completed: 正常完成
-    - 其余（none / 空 / 无法识别）: 不能默认为完成，返回 unknown 并保留原始原因
-    - 找不到该任务行: CUPS 重启或队列被清空，状态无法确认
+    以 job-state 为准（跨 CUPS 版本稳定）。不能用 job-state-reasons：
+    CUPS 2.2.7 ~ 2.4.7 会把完成/取消/中止的 reasons 统一覆盖成
+    processing-to-stop-point，无法区分三种终态。
 
     Returns:
         (state, reason)，state 为 'completed' / 'cancelled' / 'failed' / 'unknown'，
-        reason 为 CUPS 的 Alerts 原文（可能为空）
+        reason 为可展示的 job-state-reasons（已过滤无意义值）。
     """
-    try:
-        result = _lpstat(['-l', '-W', 'all', '-o', printer_name])
-        if result.returncode != 0:
-            return 'unknown', ''
-
-        job_prefix = f"{printer_name}-{cups_job_id} "
-        lines = result.stdout.split('\n')
-
-        # 收集该任务属性块：从任务行开始，直到下一个非缩进行的下一任务/打印机即结束
-        block = []
-        found = False
-        in_block = False
-        for line in lines:
-            s = line.strip()
-            if s.startswith(job_prefix):
-                found = True
-                in_block = True
-                block = [s]
-                continue
-            if in_block:
-                if s == '' or (line and not line[0].isspace()):
-                    break
-                block.append(s)
-
-        if not found:
-            # 任务行都找不到（CUPS 重启 / 队列已清空），无法确认
-            return 'unknown', ''
-
-        # 在属性块中查找 Alerts/Alert 字段（兼容不同 CUPS 版本的大小写）
-        alerts = ''
-        for s in block:
-            if s.startswith('Alerts:') or s.startswith('Alert:'):
-                alerts = s.split(':', 1)[1].strip().lower()
-                break
-
-        if 'cancel' in alerts:
-            return 'cancelled', alerts
-        if 'abort' in alerts or 'job-completed-with-errors' in alerts:
-            return 'failed', alerts
-        # IPP backend 实际上没能等待打印机终态（不支持 Get-Job-Attributes、
-        # 打印机关闭了作业历史/状态查询、或未返回 job-id）。
-        # 此时即使出现 completed，也只能说明本地后端已结束，不能确认出纸完成。
-        unconfirmed_reasons = (
-            'cups-ipp-missing-get-job-attributes',
-            'cups-ipp-missing-job-history',
-            'cups-ipp-missing-job-state',
-            'cups-ipp-missing-job-id',
-        )
-        if any(reason in alerts for reason in unconfirmed_reasons):
-            return 'unknown', alerts
-        # 只有明确的完成证据才算完成；none/空/未知原因一律不下结论
-        if ('job-completed-successfully' in alerts or
-                'job-completed-with-warnings' in alerts or
-                'cups-remote-completed' in alerts):
-            return 'completed', alerts
-        return 'unknown', alerts
-    except Exception as e:
-        logger.error(f"查询任务最终状态失败：{e}")
-        return 'unknown', ''
+    state, reasons = _query_job_state(printer_name, cups_job_id)
+    final_state = _JOB_STATE_TO_FINAL.get(state or '')
+    if final_state:
+        return final_state, _displayable_reason(reasons)
+    return 'unknown', _displayable_reason(reasons)
 
 
 def _active_job_state(block_lines):
@@ -1454,16 +1563,18 @@ def monitor_job_progress(job_id, cups_job_id, printer_name):
     监控打印任务进度（根据队列位置）
 
     每秒检查任务是否在 CUPS 队列中：
-    - 不在队列：连续两次确认后读取 CUPS 历史属性判定终态
+    - 不在队列：连续两次确认后读取该任务的 job-state 判定终态
+      （completed/canceled/aborted；不使用随版本变化的 job-state-reasons）
     - 在队列中且为最小 job ID：处于队首，开始处理计时
     - 在队列中但不是最小 job ID：排队等待
-    - hold / stopped：提示等待人工处理，不再假装打印中
+    - hold / stopped / pending-held / processing-stopped：提示等待人工处理
     - 超过 10 分钟：继续监控，状态中显示已执行时长
     - 安全上限：2 小时（避免线程永久存活）
 
     容错：查询失败按 1 秒间隔重试，仅用于覆盖网络丢包等短暂抖动；
     连续 5 次失败说明 CUPS 本身不可用（如 cupsd 重启），标记 error 并退出监控。
-    单次查不到任务不算数，需连续两次确认后才会去读取终态。
+    单次查不到任务不算数，需连续两次确认后才会去读取终态；终态查询失败时
+    再等待约 12 秒，避免历史尚未落盘就误判为未知。
     """
     start_time = time.time()
     processing_start_time = None
@@ -1471,7 +1582,7 @@ def monitor_job_progress(job_id, cups_job_id, printer_name):
     long_job_notice_time = 10 * 60
     max_query_failures = 5
     missing_confirmations = 2
-    max_unknown_confirmations = 3
+    max_unknown_confirmations = 12
     consecutive_query_failures = 0
     missing_streak = 0
     unknown_streak = 0
@@ -1540,62 +1651,75 @@ def monitor_job_progress(job_id, cups_job_id, printer_name):
             current_cups_id = int(cups_job_id)
             job_in_queue = queue_result.returncode == 0 and current_cups_id in blocks
 
+            final_state = None
+            final_reason = ''
+
             if job_in_queue:
                 missing_streak = 0
                 unknown_streak = 0
-                job_state = _active_job_state(blocks[current_cups_id])
 
-                # 被 hold / stopped 的任务不参与“队首”判断，避免阻塞后续任务
-                printable_ids = [
-                    jid for jid in blocks
-                    if jid == current_cups_id or _active_job_state(blocks[jid]) is None
-                ]
-                is_front = printable_ids and current_cups_id == min(printable_ids)
+                # job-state 是权威状态；取不到时退回文本判断（兼容 ipptool 不可用）
+                ipp_state, ipp_reasons = _query_job_state(printer_name, cups_job_id)
+                active_state = ipp_state
+                if active_state is None:
+                    active_state = _active_job_state(blocks[current_cups_id])
 
-                if job_state == 'held':
-                    with print_jobs_lock:
-                        if job_id in print_jobs:
-                            print_jobs[job_id]['status'] = 'held'
-                            print_jobs[job_id].update(_message_fields('job.held'))
-                    # 只在状态切换时记录，避免每秒一条日志
-                    if job_status != 'held':
-                        logger.warning(f"任务 {job_id} 处于 hold 状态，等待人工恢复")
-                elif job_state == 'stopped':
-                    with print_jobs_lock:
-                        if job_id in print_jobs:
-                            print_jobs[job_id]['status'] = 'stopped'
-                            print_jobs[job_id].update(_message_fields('job.stopped'))
-                    if job_status != 'stopped':
-                        logger.warning(f"任务 {job_id} 处于 stopped 状态，等待人工处理")
-                elif is_front:
-                    # 队首：开始或继续处理计时
-                    if processing_start_time is None:
-                        processing_start_time = time.time()
-                    processing_elapsed = time.time() - processing_start_time
-                    progress = min(90, int(processing_elapsed))
-                    with print_jobs_lock:
-                        if job_id in print_jobs:
-                            print_jobs[job_id]['status'] = 'processing'
-                            print_jobs[job_id]['progress'] = progress
-                            if elapsed_time >= long_job_notice_time:
-                                print_jobs[job_id].update(_message_fields('job.processing_long', minutes=elapsed_minutes))
-                            else:
-                                print_jobs[job_id].update(_message_fields('job.processing', percent=progress))
-                    logger.debug(f"任务 {job_id} 正在打印，进度：{progress}%")
+                if ipp_state in _JOB_STATE_TO_FINAL:
+                    # 队列快照滞后于终态，以 job-state 为准
+                    final_state = _JOB_STATE_TO_FINAL[ipp_state]
+                    final_reason = _displayable_reason(ipp_reasons)
                 else:
-                    # 排队中：重置处理计时，显示前方任务数
-                    processing_start_time = None
-                    sorted_ids = sorted(printable_ids)
-                    position = sorted_ids.index(current_cups_id)
-                    with print_jobs_lock:
-                        if job_id in print_jobs:
-                            print_jobs[job_id]['status'] = 'queued'
-                            print_jobs[job_id]['progress'] = 0
-                            if elapsed_time >= long_job_notice_time:
-                                print_jobs[job_id].update(_message_fields('job.queued_long', position=position, minutes=elapsed_minutes))
-                            else:
-                                print_jobs[job_id].update(_message_fields('job.queued', position=position))
-                    logger.debug(f"任务 {job_id} 排队中，前方 {position} 个任务")
+                    # 被 hold / stopped 的任务不参与“队首”判断，避免阻塞后续任务
+                    printable_ids = [
+                        jid for jid in blocks
+                        if jid == current_cups_id or _active_job_state(blocks[jid]) is None
+                    ]
+                    is_front = printable_ids and current_cups_id == min(printable_ids)
+
+                    if active_state in ('pending-held', 'held'):
+                        with print_jobs_lock:
+                            if job_id in print_jobs:
+                                print_jobs[job_id]['status'] = 'held'
+                                print_jobs[job_id].update(_message_fields('job.held'))
+                        # 只在状态切换时记录，避免每秒一条日志
+                        if job_status != 'held':
+                            logger.warning(f"任务 {job_id} 处于 hold 状态，等待人工恢复")
+                    elif active_state in ('processing-stopped', 'stopped'):
+                        with print_jobs_lock:
+                            if job_id in print_jobs:
+                                print_jobs[job_id]['status'] = 'stopped'
+                                print_jobs[job_id].update(_message_fields('job.stopped'))
+                        if job_status != 'stopped':
+                            logger.warning(f"任务 {job_id} 处于 stopped 状态，等待人工处理")
+                    elif is_front:
+                        # 队首：开始或继续处理计时
+                        if processing_start_time is None:
+                            processing_start_time = time.time()
+                        processing_elapsed = time.time() - processing_start_time
+                        progress = min(90, int(processing_elapsed))
+                        with print_jobs_lock:
+                            if job_id in print_jobs:
+                                print_jobs[job_id]['status'] = 'processing'
+                                print_jobs[job_id]['progress'] = progress
+                                if elapsed_time >= long_job_notice_time:
+                                    print_jobs[job_id].update(_message_fields('job.processing_long', minutes=elapsed_minutes))
+                                else:
+                                    print_jobs[job_id].update(_message_fields('job.processing', percent=progress))
+                        logger.debug(f"任务 {job_id} 正在打印，进度：{progress}%")
+                    else:
+                        # 排队中：重置处理计时，显示前方任务数
+                        processing_start_time = None
+                        sorted_ids = sorted(printable_ids)
+                        position = sorted_ids.index(current_cups_id)
+                        with print_jobs_lock:
+                            if job_id in print_jobs:
+                                print_jobs[job_id]['status'] = 'queued'
+                                print_jobs[job_id]['progress'] = 0
+                                if elapsed_time >= long_job_notice_time:
+                                    print_jobs[job_id].update(_message_fields('job.queued_long', position=position, minutes=elapsed_minutes))
+                                else:
+                                    print_jobs[job_id].update(_message_fields('job.queued', position=position))
+                        logger.debug(f"任务 {job_id} 排队中，前方 {position} 个任务")
             else:
                 # 单次成功查询里看不到任务不算数，需连续两次确认，避免调度竞态
                 if queue_result.returncode == 0:
@@ -1604,25 +1728,37 @@ def monitor_job_progress(job_id, cups_job_id, printer_name):
                         time.sleep(1)
                         continue
 
-                # 任务不在活动队列：确认最终状态（可能完成、被取消或被中止）
+                # 任务不在活动队列：按 job-state 确认最终状态（完成/取消/中止）
                 final_state, final_reason = get_job_final_state(printer_name, cups_job_id)
 
-                # 终态暂时查不到可能是历史属性尚未落盘，连续确认仍未知才定论
+                # 终态暂时查不到可能是历史尚未落盘或查询失败，连续确认仍未知才定论
                 if final_state == 'unknown' and queue_result.returncode == 0:
                     unknown_streak += 1
                     if unknown_streak < max_unknown_confirmations:
                         time.sleep(1)
                         continue
 
+            if final_state:
                 if final_state == 'completed':
                     if processing_start_time is None:
                         processing_start_time = start_time
                     total_time = int(time.time() - processing_start_time)
-                    completion_confirmed = False
+                    with print_jobs_lock:
+                        completion_confirmed = (job_id in print_jobs and
+                                                print_jobs[job_id].get('completion_confirmed', False))
+                    # 基础条件（ipp + waitjob）满足还不够：打印机必须支持
+                    # Get-Job-Attributes，否则 ipp backend 不会等待打印机终态，
+                    # 数据发完即结束任务，不能确认出纸完成。
+                    if completion_confirmed and not printer_supports_get_job_attributes(printer_name):
+                        completion_confirmed = False
+                        logger.warning(
+                            f"打印机 {printer_name} 未声明支持 Get-Job-Attributes，"
+                            f"任务 {job_id} 降级为“已发送，出纸未确认”"
+                        )
                     with print_jobs_lock:
                         if job_id in print_jobs:
-                            completion_confirmed = print_jobs[job_id].get('completion_confirmed', False)
-                            # 非 ipp:// 或 waitjob=off 时，只能确认“已发送”，不能确认出纸完成，
+                            # 非 ipp://、waitjob=off 或打印机不支持 Get-Job-Attributes 时，
+                            # 只能确认“已发送”，不能确认出纸完成，
                             # 因此用独立的 sent 状态，避免界面显示绿色的“已完成”。
                             print_jobs[job_id]['status'] = 'completed' if completion_confirmed else 'sent'
                             print_jobs[job_id]['progress'] = 100
