@@ -396,6 +396,16 @@ MESSAGES = {
         'zh': '已停止',
         'en': 'Stopped',
     },
+
+    # ---------- 更新检查 ----------
+    'update.error.network': {
+        'zh': '无法连接版本服务器，请检查网络',
+        'en': 'Unable to reach the version server. Please check your network.',
+    },
+    'update.error.local_version': {
+        'zh': '本地版本号无效，无法检查更新',
+        'en': 'Local version is invalid, unable to check for updates.',
+    },
 }
 
 
