@@ -54,11 +54,11 @@ DISPLAY_VERSION = f"v{APP_VERSION}" if APP_VERSION != 'unknown' else 'unknown'
 
 # ---- 更新检查 ----
 # 远程版本来源：GitHub 仓库根目录的 version 文件（与本地格式一致，纯数字）
-# GitHub raw 为权威源（无 CDN 缓存，始终最新）；jsDelivr CDN 仅作降级备用
+# GitHub raw 为权威源（无缓存，始终最新）；gh-proxy 镜像代理 raw，作为 raw 不可达时的兜底
 GITHUB_RAW_VERSION_URL = 'https://raw.githubusercontent.com/wishday/cups-web-print/main/version'
-GITHUB_CDN_VERSION_URL = 'https://cdn.jsdelivr.net/gh/wishday/cups-web-print@main/version'
+GITHUB_MIRROR_VERSION_URL = 'https://gh-proxy.com/https://raw.githubusercontent.com/wishday/cups-web-print/main/version'
 UPDATE_CHECK_TIMEOUT = 10  # 单次请求超时（秒）
-UPDATE_CHECK_RETRIES = 3   # 失败最大重试轮数（每轮先取权威源，再取 CDN 兜底）
+UPDATE_CHECK_RETRIES = 3   # 失败最大重试轮数（每轮先取权威源，再取镜像兜底）
 UPDATE_CHECK_BACKOFF = 1   # 重试间隔（秒）
 MAX_VERSION_RESPONSE_BYTES = 64      # 远程 version 文件允许的最大字节数
 
@@ -117,12 +117,12 @@ def _fetch_version_from(url):
 
 def fetch_remote_version():
     """
-    从远端获取版本号（权威源优先 + CDN 兜底，带超时与重试）
+    从远端获取版本号（权威源优先 + gh-proxy 镜像兜底，带超时与重试）
 
-    每轮先请求 GitHub raw（无缓存、始终最新），失败则请求 jsDelivr CDN。
+    每轮先请求 GitHub raw（无缓存、始终最新），失败则请求 gh-proxy 镜像。
     任一轮任一源取到版本号就立即返回，不会为了 raw 新鲜度跑满所有轮次。
     只有连续 UPDATE_CHECK_RETRIES 轮两个源都失败时才返回 None。
-    CDN 可能陈旧，但好过检查失败。
+    镜像是第三方代理，可能不可用；返回值仍会做格式与长度校验。
 
     Returns:
         str: 远程版本号（纯数字），全部失败返回 None
@@ -131,9 +131,9 @@ def fetch_remote_version():
         raw = _fetch_version_from(GITHUB_RAW_VERSION_URL)
         if raw:
             return raw
-        cdn = _fetch_version_from(GITHUB_CDN_VERSION_URL)
-        if cdn:
-            return cdn
+        mirror = _fetch_version_from(GITHUB_MIRROR_VERSION_URL)
+        if mirror:
+            return mirror
         if attempt < UPDATE_CHECK_RETRIES:
             time.sleep(UPDATE_CHECK_BACKOFF)
     return None
