@@ -455,7 +455,7 @@
 
         // Update check: poll backend /api/update-check and display result
         const UPDATE_POLL_INTERVAL = 2000;
-        const UPDATE_POLL_MAX = 35; // poll for at most ~70 seconds
+        const UPDATE_POLL_MAX = 45; // poll for at most ~90s (backend worst case ~62s for 3 raw+CDN rounds)
         function checkForUpdate() {
             const notice = document.getElementById('updateNotice');
             if (!notice) return;
@@ -463,7 +463,7 @@
             const pollTimer = setInterval(async () => {
                 pollCount++;
                 try {
-                    const resp = await apiFetch('/api/update-check');
+                    const resp = await apiFetch('/api/update-check', { cache: 'no-store' });
                     const data = await resp.json();
                     if (data.status === 'checking') {
                         if (pollCount >= UPDATE_POLL_MAX) {
@@ -480,6 +480,10 @@
                         notice.innerHTML = '';
                         document.getElementById('versionTag').textContent = '(latest)';
                     } else if (data.status === 'error') {
+                        // Design intent: update check is a non-critical add-on and fails silently.
+                        // When the network or version source is unavailable, do not surface a
+                        // red warning on the print page or disturb the printing workflow.
+                        // Error details remain available via the `error` field of /api/update-check.
                         document.getElementById('versionTag').textContent = '';
                         notice.innerHTML = '';
                     }
